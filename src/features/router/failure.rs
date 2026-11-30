@@ -133,7 +133,8 @@ pub(crate) fn extract_stream_error_event(value: &Value) -> Option<(String, Strin
 
 /// 从已收集的完整响应/流文本扫描错误事件：先试整体 JSON（非流式 200 错误体），
 /// 再逐行扫描 SSE `data:` 事件。返回最后一个可识别的 (code, message)。
-fn scan_error_event_text(body_text: &str) -> Option<(String, String)> {
+/// 供 responses 透传流 EOF 后补发 response.failed 终态复用（REQ-367）。
+pub(crate) fn scan_error_event_text(body_text: &str) -> Option<(String, String)> {
     let trimmed = body_text.trim();
     if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
         // SSE 流文本：逐行找 data: 事件
