@@ -114,10 +114,22 @@ impl PassthroughGuard {
             return LineClass::Content;
         };
         let Some(event_type) = value.get("type").and_then(Value::as_str) else {
+            // 无 type 字段（chat/智谱风格错误体等）：交由错误识别判定，
+            // 无法识别仍按已提交透传（宁可透传，不误重试）。REQ-367。
+            if let Some((code, message)) =
+                crate::features::router::failure::extract_stream_error_event(&value)
+            {
+                return LineClass::Retry(format!("{code}: {message}"));
+            }
             return LineClass::Content;
         };
         match event_type {
             "response.created" | "response.in_progress" | "ping" => LineClass::Meta,
+            // 上游错误事件（智谱/BigModel HTTP 200 流内限流、网络错误等五种形状，
+            // 识别逻辑复用 failure::extract_stream_error_event）：此时客户端
+            // 仍零字节，按可重试终止处理，换 key 静默重试（REQ-367：此前
+            // 原样透传错误字节后无声 EOF，pi 端报 "stream ended before a
+            // terminal response event" 且无重试机会）。
             "response.incomplete" => {
                 // reason 在 response.incomplete_details 下（OpenAI/Ark 实际形状）；
                 // 兼容少数网关的顶层扁平写法。
@@ -135,7 +147,14 @@ impl PassthroughGuard {
                 };
                 LineClass::Retry(desc)
             }
-            _ => LineClass::Content,
+            _ => {
+                if let Some((code, message)) =
+                    crate::features::router::failure::extract_stream_error_event(&value)
+                {
+                    return LineClass::Retry(format!("{code}: {message}"));
+                }
+                LineClass::Content
+            }
         }
     }
 }
@@ -174,6 +193,57 @@ mod tests {
             other => panic!("expected RetryZeroOutput, got {other:?}"),
         }
         assert!(!g.is_flushed());
+    }
+
+    /// REQ-367：智谱 HTTP 200 流内限流错误（chat 风格 {code,msg}）在缓冲期
+    /// 应识别为可重试终止（换 key 静默重试），而非原样透传后无声 EOF。
+    #[test]
+    fn zhipu_chat_style_error_event_is_retryable() {
+        let mut g = PassthroughGuard::new();
+        let action = feed_all(
+            &mut g,
+            &[
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+                "data: {\"code\":1302,\"msg\":\"您的账户已达到速率限制，请您控制请求频率\"}\n\n",
+            ],
+        );
+        match action {
+            FeedAction::RetryZeroOutput(reason) => {
+                assert!(
+                    reason.contains("1302"),
+                    "reason should carry code: {reason}"
+                );
+            }
+            other => panic!("expected RetryZeroOutput, got {other:?}"),
+        }
+        assert!(!g.is_flushed());
+    }
+
+    /// REQ-367：Responses 风格流内 error 事件同样可重试。
+    #[test]
+    fn responses_error_event_is_retryable() {
+        let mut g = PassthroughGuard::new();
+        let action = feed_all(
+            &mut g,
+            &["data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"网络错误，错误id 123\"}\n\n"],
+        );
+        assert!(matches!(action, FeedAction::RetryZeroOutput(_)));
+        assert!(!g.is_flushed());
+    }
+
+    /// 正常内容事件（delta）必须仍然冲刷提交，不受错误识别影响。
+    #[test]
+    fn delta_after_created_still_flushes() {
+        let mut g = PassthroughGuard::new();
+        let action = feed_all(
+            &mut g,
+            &[
+                "data: {\"type\":\"response.created\"}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你\"}\n\n",
+            ],
+        );
+        assert!(matches!(action, FeedAction::Forward { .. }));
+        assert!(g.is_flushed());
     }
 
     #[test]

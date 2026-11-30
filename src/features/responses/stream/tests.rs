@@ -308,16 +308,22 @@ async fn all_keys_429_ends_with_error_event_not_empty_stream() {
     let text = String::from_utf8_lossy(&body);
     server.abort();
 
-    // 核心断言：不是空流，且带 SSE error 事件与上游 429 文案（dsh 才能按
-    // RATE_LIMIT 分类；修复前这里 body 是空的）。
+    // 核心断言：不是空流，且带 pi 可识别的 response.failed 终态事件与上游
+    // 429 文案（dsh 才能按 RATE_LIMIT 分类；修复前这里 body 是空的；
+    // REQ-367：旧 event:error 形状 pi 不识别，仍会报 stream ended before a
+    // terminal response event）。
     assert!(!text.is_empty(), "stream must not end empty on all-key 429");
     assert!(
-        text.contains("event: error"),
-        "expected SSE error event, got: {text}"
+        text.contains("event: response.failed") && text.contains("\"type\":\"response.failed\""),
+        "expected pi-recognizable response.failed event, got: {text}"
     );
     assert!(
         text.contains("429") || text.contains("too frequent"),
         "expected rate-limit wording in error, got: {text}"
+    );
+    assert!(
+        text.contains("provider returned an error"),
+        "expected retryable wording for pi auto-retry, got: {text}"
     );
     // 只发生了一次真实上游请求（failover 未空转重试同一 key）。
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -737,8 +743,8 @@ async fn zp_midstream_quota_error_freezes_key_and_unbinds_session() {
     server.abort();
 
     assert!(
-        text.contains("event: error"),
-        "流尾应下发错误事件而非静默中断: {text}"
+        text.contains("event: response.failed") && text.contains("\"type\":\"response.failed\""),
+        "流尾应下发 pi 可识别的 response.failed 终态而非静默中断: {text}"
     );
     assert!(
         text.contains("5 小时使用上限"),
@@ -1104,4 +1110,128 @@ fn chat_sse_line_parser_finish_flushes_tail_without_newline() {
     let out = p.finish();
     assert_eq!(out.len(), 1, "无换行残尾应被 finish 冲出: {out:?}");
     assert_eq!(out[0]["choices"][0]["finish_reason"], "tool_calls");
+}
+
+/// REQ-367 端到端：透传模式下上游 HTTP 200 + 流内限流错误（智谱 chat 风格
+/// {code,msg}）应被缓冲期守卫识别，客户端零字节，换第二个 key 静默重试，
+/// 客户端最终拿到的是第二个 key 的**正常完整流**（含 response.completed），
+/// 而非错误字节原样透传。
+#[tokio::test]
+async fn passthrough_midstream_error_retries_silently_on_second_key() {
+    use crate::app::AppState;
+    use crate::config::{KeyRef, ModelAlias, Settings};
+    use axum::body::to_bytes;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_server = hits.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move || {
+            let n = hits_for_server.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                // 第 1 次（key jt2，坏）：智谱 chat 风格限流错误体；
+                // 第 2 次（换 key jt3，好）：正常完整 Responses 流。
+                let sse = if n == 1 {
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bad\"}}\n\n\
+                     data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"已达到 5 小时使用上限，2099-01-01 00:00:00 后可继续使用。\"}}\n\n".to_string()
+                } else {
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_good\"}}\n\n\
+                     data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n\
+                     data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_good\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n\
+                     data: [DONE]\n\n".to_string()
+                };
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    axum::body::Body::from_stream(futures_util::stream::once(async move {
+                        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(sse))
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let settings: Settings = embedded_error_settings();
+    let app_state = AppState::new(settings).unwrap();
+    {
+        let mut st = app_state.state.lock().unwrap();
+        st.set_test_key_value("jt2", "zp-key-value-2");
+        st.set_test_key_value("jt3", "zp-key-value-3");
+    }
+
+    let alias = ModelAlias::new(
+        "zp/passthrough-retry-test",
+        "openai/zp-passthrough-retry-test",
+        "",
+        vec![
+            KeyRef {
+                name: "jt2".into(),
+                weight: 1,
+                provider: "zp".into(),
+                billing_type: "subscription".into(),
+                daily_token_quota: None,
+            },
+            KeyRef {
+                name: "jt3".into(),
+                weight: 1,
+                provider: "zp".into(),
+                billing_type: "subscription".into(),
+                daily_token_quota: None,
+            },
+        ],
+        None,
+    )
+    .with_responses_base_url(Some(format!("http://{addr}")));
+
+    let response = crate::features::responses::stream::stream_responses_route(
+        app_state.clone(),
+        vec![alias],
+        None,
+        json!({ "model": "zp/passthrough-retry-test", "input": "hi", "stream": true }),
+        None,
+    )
+    .await;
+
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    server.abort();
+
+    // 客户端最终收到的是第二个 key 的正常流（completed 终态，非 failed）。
+    assert!(
+        text.contains("\"type\":\"response.completed\""),
+        "换 key 重试后应透传正常流, got: {text}"
+    );
+    assert!(
+        !text.contains("response.failed"),
+        "客户端不应看到任何错误终态（坏 key 错误应被静默消化）: {text}"
+    );
+    // 坏 key 的错误字节（5 小时限额错误体）不得泄漏给客户端。
+    assert!(
+        !text.contains("5 小时使用上限"),
+        "上游错误体不应原样透传给客户端: {text}"
+    );
+    // 两个 key 各命中一次上游。
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "应换 key 重试一次: hits={hits:?}"
+    );
+    // 坏 key 被流内错误分类冻结。
+    let snapshot = app_state.state.lock().unwrap().snapshot().unwrap();
+    let frozen = snapshot["frozen"].as_object().expect("frozen map in state");
+    // 两个 key weight 相同，select 无会话粘性时首个 key 不确定（可能是 jt2 或 jt3），
+    // 因此只断言「恰好一个 key 按五小时限额被冻结」，而非具体 key 名。
+    assert_eq!(frozen.len(), 1, "应恰好冻结拿错流的那一个 key: {frozen:?}");
+    for entry in frozen.values() {
+        assert_eq!(entry["reason"], "five_hour_quota", "冻结原因: {frozen:?}");
+    }
 }

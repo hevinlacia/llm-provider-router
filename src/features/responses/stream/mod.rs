@@ -33,7 +33,7 @@ use crate::features::router::util::should_retry_upstream_send;
 use crate::features::router::{
     apply_embedded_failure, circuit_breaker_on_exhaustion, extract_stream_error_event,
     handle_connect_failure, handle_embedded_failure, handle_response_failure, note_stream_break,
-    note_success_differential, note_zero_output_incomplete, FailureAction,
+    note_success_differential, note_zero_output_incomplete, scan_error_event_text, FailureAction,
 };
 use crate::routes::resp::internal_error;
 use axum::body::{Body, Bytes};
@@ -144,11 +144,15 @@ pub(crate) async fn stream_responses_route(
                 alias.base_url.trim().is_empty()
             };
             if endpoint_missing {
-                yield Ok::<Bytes, std::convert::Infallible>(Bytes::from(sse_error_message(if is_passthrough {
-                    "provider responses_base_url is empty; cannot pass through /v1/responses"
-                } else {
-                    "provider has no chat completions base_url configured; cannot translate /v1/responses"
-                })));
+                yield Ok::<Bytes, std::convert::Infallible>(Bytes::from(sse_responses_failed_event(
+                    "configuration_error",
+                    if is_passthrough {
+                        "provider responses_base_url is empty; cannot pass through /v1/responses"
+                    } else {
+                        "provider has no chat completions base_url configured; cannot translate /v1/responses"
+                    },
+                    false,
+                )));
                 return;
             }
             let (endpoint, upstream_payload) = if is_passthrough {
@@ -203,10 +207,10 @@ pub(crate) async fn stream_responses_route(
                         ) {
                             Ok(result) => result,
                             Err(message) => {
-                                yield Ok(Bytes::from(sse_error_event(
-                                    &alias.alias,
-                                    tried.len(),
+                                yield Ok(Bytes::from(sse_responses_failed_event(
+                                    "upstream_exhausted",
                                     &message,
+                                    true,
                                 )));
                                 return;
                             }
@@ -235,7 +239,11 @@ pub(crate) async fn stream_responses_route(
                 let key_value = match upstream_key_value_locked(&app, &key) {
                     Ok(value) => value,
                     Err(message) => {
-                        yield Ok(Bytes::from(sse_error_event(&alias.alias, tried.len(), &message)));
+                        yield Ok(Bytes::from(sse_responses_failed_event(
+                            "configuration_error",
+                            &message,
+                            false,
+                        )));
                         return;
                     }
                 };
@@ -341,8 +349,12 @@ pub(crate) async fn stream_responses_route(
                             continue;
                         }
                         FailureAction::Abort { message, .. } => {
-                            // 转成 Responses SSE error 事件
-                            yield Ok(Bytes::from(sse_error_message(&message)));
+                            // 转成 Responses response.failed 事件（pi 可识别、可自动重试）
+                            yield Ok(Bytes::from(sse_responses_failed_event(
+                                "upstream_error",
+                                &message,
+                                true,
+                            )));
                             return;
                         }
                     }
@@ -402,13 +414,30 @@ pub(crate) async fn stream_responses_route(
                         }
                     }
                     if let Some(reason) = retry_zero_output {
-                        note_zero_output_incomplete(
-                            &app,
-                            &alias,
-                            &key,
-                            &reason,
-                            session_id.as_deref(),
-                        );
+                        // 缓冲期识别的两类可重试终止（客户端均零字节，换 key 静默重试）：
+                        // a) 上游错误事件（智谱 HTTP 200 流内限流/网络错误等）→ 走
+                        //    分类动作（限流/invalid 分类冻结 + 解绑会话粘性），
+                        //    REQ-367 新增；
+                        // b) incomplete/network_error → 原零输出差分冻结。
+                        let buffered_text = String::from_utf8_lossy(&body_text);
+                        if let Some((code, message)) = scan_error_event_text(&buffered_text) {
+                            apply_embedded_failure(
+                                &app,
+                                &alias,
+                                &key,
+                                &code,
+                                &message,
+                                session_id.as_deref(),
+                            );
+                        } else {
+                            note_zero_output_incomplete(
+                                &app,
+                                &alias,
+                                &key,
+                                &reason,
+                                session_id.as_deref(),
+                            );
+                        }
                         last_failure_transient = true;
                         last_error = Some(format!(
                             "zero-output incomplete from {}/{}: {}",
@@ -446,9 +475,11 @@ pub(crate) async fn stream_responses_route(
                                             &message,
                                             session_id.as_deref(),
                                         );
-                                        yield Ok(Bytes::from(sse_error_message(&format!(
-                                            "{code}: {message}"
-                                        ))));
+                                        yield Ok(Bytes::from(sse_responses_failed_event(
+                                            &code,
+                                            &message,
+                                            true,
+                                        )));
                                         return;
                                     }
                                     let events = sse.feed(&value);
@@ -500,8 +531,16 @@ pub(crate) async fn stream_responses_route(
                 // 识别并冻结坏 key；流已提交无法对本请求换 key 重试，
                 // 冻结 + 解绑保证下一次请求自动故障切换到健康 target。
                 // （翻译分支检测到错误时已提前返回，此处主要覆盖透传分支。）
+                let embedded = scan_error_event_text(&body_text);
                 let stream_failed =
                     handle_embedded_failure(&app, &alias, &key, &body_text, session_id.as_deref());
+                if let Some((code, message)) = embedded {
+                    // 流已提交（可能已转发部分/全部上游字节）：补发 pi 可识别的
+                    // response.failed 终态事件，替代此前无声 EOF —— 否则 pi 端
+                    // 报 "stream ended before a terminal response event"
+                    // （REQ-367：智谱 HTTP 200 流内限流/网络错误的现场症状）。
+                    yield Ok(Bytes::from(sse_responses_failed_event(&code, &message, true)));
+                }
                 if !stream_failed {
                     // 请求内差分冻结：本请求先 transient 失败过的 key 在此被同行成功反向冻结。
                     // 流实际失败时不做差分冻结（同行成功的前提不成立）。
@@ -520,7 +559,11 @@ pub(crate) async fn stream_responses_route(
         if let Some(error) = last_error {
             let shown = if total_tried > 0 { total_tried } else { 1 };
             let alias = if total_tried > 0 { failed_alias } else { "router".to_string() };
-            yield Ok(Bytes::from(sse_error_event(&alias, shown, &error)));
+            yield Ok(Bytes::from(sse_responses_failed_event(
+                "upstream_exhausted",
+                &format!("all {shown} upstream keys failed for {alias}: {error}"),
+                true,
+            )));
         }
     };
 
@@ -1197,24 +1240,42 @@ fn sse_event(event_type: &str, data: Value) -> String {
     format!("event: {event_type}\ndata: {}\n\n", data)
 }
 
-fn sse_error_message(message: &str) -> String {
+/// 客户端可见的错误终态（Responses `response.failed` 事件，pi 可识别）。
+///
+/// pi 端 SSE 解析按 payload `type` 字段分发：旧 `{"code","message"}` 形状
+/// 不设置 sawTerminalResponseEvent，流 EOF 后 pi 报
+/// "OpenAI Responses stream ended before a terminal response event"
+/// （REQ-367 现场：智谱 HTTP 200 流内限流/网络错误原样透传后无声 EOF）。
+/// 改发 `response.failed` 后 pi 抛 `code: message` 并终止于明确错误。
+///
+/// `retryable=true` 时 message 带可重试特征词（"provider returned an error"
+/// 在 pi 的 RETRYABLE pattern 内），pi 层会自动换轮重试；
+/// `retryable=false` 用于配置错误类（如 responses_base_url 未配置），
+/// 不诱导无意义重试。
+fn sse_responses_failed_event(code: &str, message: &str, retryable: bool) -> String {
+    let message = if retryable {
+        format!("provider returned an error (transient): {message}")
+    } else {
+        message.to_string()
+    };
+    let payload = json!({
+        "type": "response.failed",
+        "response": {
+            "id": "resp_router_error",
+            "status": "failed",
+            "error": { "code": code, "message": message },
+        },
+    });
     let mut out = String::new();
-    out.push_str(&sse_event(
-        "error",
-        json!({ "code": "upstream_error", "message": message, "param": Value::Null }),
-    ));
+    out.push_str(&sse_event("response.failed", payload));
     out.push_str("data: [DONE]\n\n");
     out
-}
-
-fn sse_error_event(alias: &str, tried: usize, exc: &str) -> String {
-    let message = format!("all {tried} upstream keys failed for {alias}: {exc}");
-    sse_error_message(&message)
 }
 
 /// 中流断开（HTTP 200 已提交、SSE body 传输中途连接断开）的客户端错误事件。
 /// 刻意不复用 "all N upstream keys failed"：那表示 key 耗尽可重试；
 /// 这里是流已部分送达后无法换 key 重试，文案需可区分（REQ-189）。
+/// 事件形状同样用 response.failed（pi 可识别），文案保留可区分特征。
 fn sse_stream_break_event(
     alias: &str,
     provider: &str,
@@ -1231,7 +1292,7 @@ fn sse_stream_break_event(
     let message = format!(
         "upstream stream broke mid-response after {bytes} bytes ({provider}/{key} for {alias}): {exc}{timeout_hint}"
     );
-    sse_error_message(&message)
+    sse_responses_failed_event("stream_break", &message, true)
 }
 
 /// 从 Responses SSE 流中提取 `response.completed` 事件的 usage（透传模式用量记录）。
