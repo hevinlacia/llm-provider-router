@@ -142,10 +142,25 @@ async fn responses_inner(
             StatusCode::BAD_REQUEST,
         );
     };
-    let route_aliases = match app.state.lock() {
-        Ok(mut state) => state.route_aliases(model_name, session_id.as_deref()),
+    // 视觉感知选路：请求带图时只在 supports_image 候选里选；全员非 vision 时显式 4xx
+    //（delta 重组发生在 handler 入口，这里拿到的已是完整 payload，含图检测天然正确）。
+    let has_image = crate::routes::resp::payload_has_image(&payload);
+    let routed = match app.state.lock() {
+        Ok(mut state) => {
+            state.route_aliases_vision_aware(model_name, session_id.as_deref(), has_image)
+        }
         Err(_) => return internal_error("router state lock poisoned"),
     };
+    if routed.vision_filtered_empty {
+        return error_response(
+            &format!(
+                "model {model_name} has no vision-capable candidate (request contains images)"
+            ),
+            "no_vision_model",
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    let route_aliases = routed.items;
     if route_aliases.is_empty() {
         return error_response(
             &format!("unsupported model alias: {model_name}"),
@@ -747,10 +762,24 @@ pub(crate) async fn compact_response(
         );
     };
     let session_id = extract_session_id(&payload, &headers);
-    let route_aliases = match app.state.lock() {
-        Ok(mut state) => state.route_aliases(model_name, session_id.as_deref()),
+    // compact 会把会话上下文发给模型做摘要，上下文可能含图——同样走视觉感知选路。
+    let has_image = crate::routes::resp::payload_has_image(&payload);
+    let routed = match app.state.lock() {
+        Ok(mut state) => {
+            state.route_aliases_vision_aware(model_name, session_id.as_deref(), has_image)
+        }
         Err(_) => return internal_error("router state lock poisoned"),
     };
+    if routed.vision_filtered_empty {
+        return error_response(
+            &format!(
+                "model {model_name} has no vision-capable candidate (request contains images)"
+            ),
+            "no_vision_model",
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    let route_aliases = routed.items;
     if route_aliases.is_empty() {
         return error_response(
             &format!("unsupported model alias: {model_name}"),

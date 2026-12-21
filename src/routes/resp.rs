@@ -109,3 +109,69 @@ pub(crate) fn inject_router_headers(
         }
     }
 }
+
+/// 递归探测 payload 是否携带图片内容（Responses: input_image / image_url；
+/// Anthropic: image；chat 形态: image_url）。delta 重组后的全量 payload 天然覆盖。
+/// 只认类型标记，不做启发式——误报会把带图请求拒之门外，漏报只会回到旧行为。
+pub(crate) fn payload_has_image(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            if let Some(t) = map.get("type").and_then(Value::as_str) {
+                if matches!(t, "input_image" | "image_url" | "image") {
+                    return true;
+                }
+            }
+            map.values().any(payload_has_image)
+        }
+        Value::Array(arr) => arr.iter().any(payload_has_image),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod vision_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn detects_images_in_all_three_protocol_shapes() {
+        // Responses：message item 内嵌 input_image
+        let responses = json!({
+            "model": "low-model-auto",
+            "input": [
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": "看图"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,xxx"},
+                ]},
+            ],
+        });
+        assert!(payload_has_image(&responses));
+        // 顶层直挂 image_url（openai 形态）
+        let flat = json!({"input": [{"type": "image_url", "image_url": "https://x"}]});
+        assert!(payload_has_image(&flat));
+        // Anthropic：content block type=image
+        let anthropic = json!({
+            "messages": [{"content": [
+                {"type": "text", "text": "看图"},
+                {"type": "image", "source": {"type": "base64", "data": "xx"}},
+            ]}],
+        });
+        assert!(payload_has_image(&anthropic));
+    }
+
+    #[test]
+    fn plain_text_payloads_are_negative() {
+        let text = json!({
+            "model": "low-model-auto",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "纯文字"}]},
+                {"role": "tool_call", "arguments": "{}"},
+            ],
+        });
+        assert!(!payload_has_image(&text));
+        // 字符串值里包含 "image" 字样不算（只认 type 标记）
+        let tricky = json!({"input": [{"content": "image_url 是个词"}]});
+        assert!(!payload_has_image(&tricky));
+        assert!(!payload_has_image(&json!("scalar")));
+    }
+}

@@ -114,10 +114,24 @@ pub(crate) async fn messages(
         );
     };
     let session_id = extract_session_id(&payload, &headers);
-    let route_aliases = match app.state.lock() {
-        Ok(mut state) => state.route_aliases(&model_name, session_id.as_deref()),
+    // 视觉感知选路：带图请求只在 supports_image 候选里选；全员非 vision 时显式 4xx。
+    let has_image = crate::routes::resp::payload_has_image(&payload);
+    let routed = match app.state.lock() {
+        Ok(mut state) => {
+            state.route_aliases_vision_aware(&model_name, session_id.as_deref(), has_image)
+        }
         Err(_) => return internal_error("router state lock poisoned"),
     };
+    if routed.vision_filtered_empty {
+        return anthropic_error_response(
+            &format!(
+                "model {model_name} has no vision-capable candidate (request contains images)"
+            ),
+            "invalid_request_error",
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    let route_aliases = routed.items;
     if route_aliases.is_empty() {
         return anthropic_error_response(
             &format!("unsupported model alias: {model_name}"),
