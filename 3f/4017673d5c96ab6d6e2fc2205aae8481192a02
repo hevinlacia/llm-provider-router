@@ -1,0 +1,23 @@
+src/features/responses/delta.rs
+  c27452d5f41d8f79 322-328,550-584
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.3.4",
+  "base_commit_sha": "3f4017673d5c96ab6d6e2fc2205aae8481192a02",
+  "prompts": {
+    "c27452d5f41d8f79": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a2965d-cf26-7650-9631-e139ad2689c7",
+        "model": "low-model-auto"
+      },
+      "human_author": "hevinlacia <hevinlacia@gmail.com>",
+      "messages": [],
+      "total_additions": 39,
+      "total_deletions": 1,
+      "accepted_lines": 42,
+      "overriden_lines": 0
+    }
+  }
+}
