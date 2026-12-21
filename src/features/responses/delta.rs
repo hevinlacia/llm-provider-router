@@ -319,7 +319,13 @@ pub(crate) fn apply_delta(payload: &mut Value, settings: &Settings) -> Result<Ad
         .ok_or(DeltaMiss::Rejected("payload must be an object"))?;
     obj.remove("x_delta");
     obj.insert("input".to_string(), Value::Array(items));
-    obj.insert("instructions".to_string(), instructions);
+    // pi 的 payload 顶层始终有 instructions（string）；agent-loop（Rust 客户端）把 system
+    // 放进 input 首条 item、不带这个字段 —— register_full 会把它存成 Null。回填
+    // instructions: null 会改变转发形态（上游对显式 null 可能直接 400），所以只在该字段
+    // 真实存在时才回填。base_hash 的计算不受影响（Null 与缺失同价）。
+    if !instructions.is_null() {
+        obj.insert("instructions".to_string(), instructions);
+    }
     Ok(Advance { new_hash })
 }
 
@@ -539,6 +545,41 @@ mod tests {
             "x_delta": {"v": 1, "token": token, "base_hash": advance.new_hash, "append": []}
         });
         apply_delta(&mut p3, &s).expect("advance 2");
+    }
+
+    #[test]
+    fn absent_instructions_stay_absent_after_recombine() {
+        // agent-loop（Rust 客户端）形态：无顶层 instructions（system 在 input 首条 item）。
+        // register_full 缓存 Null；重组后不得回填 instructions: null（改变转发形态，
+        // 上游对显式 null 可能直接 400）。
+        let _g = test_guard();
+        let s = settings();
+        let p1 = json!({
+            "model": "m",
+            "stream": true,
+            "input": [
+                {"role": "developer", "content": "sys"},
+                {"role": "user", "content": "q1"},
+            ],
+        });
+        let (token, hash1) = register_full(&p1, &s).expect("register");
+        let mut p2 = json!({
+            "model": "m",
+            "stream": true,
+            "x_delta": {
+                "v": 1,
+                "token": token,
+                "base_hash": hash1,
+                "append": [{"role": "user", "content": "q2"}],
+            }
+        });
+        apply_delta(&mut p2, &s).expect("advance");
+        assert!(
+            p2.get("instructions").is_none(),
+            "absent instructions must not be backfilled"
+        );
+        assert_eq!(p2["input"].as_array().unwrap().len(), 3);
+        assert_eq!(p2["input"][2]["content"], json!("q2"));
     }
 
     #[test]
